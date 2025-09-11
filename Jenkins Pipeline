@@ -1,0 +1,113 @@
+pipeline {
+    agent any
+
+    environment {
+        APP_NAME       = "spring-boot-hello"
+        JAR_NAME       = "spring-boot-hello-0.0.1-SNAPSHOT.jar"
+        APP_DIR        = "/home/ubuntu"
+        APP_PORT       = "9090"
+        PID_FILE       = "${APP_DIR}/app.pid"
+        LOG_FILE       = "${APP_DIR}/app.log"
+        SSH_CREDENTIALS= "aws"           // Jenkins credential ID for EC2 key
+        EC2_USER       = "ubuntu"
+        EC2_HOST       = "34.207.98.228"
+        MAX_LOGS       = 5
+        HEALTH_TIMEOUT = 60               // in seconds
+        HEALTH_INTERVAL= 5                // in seconds
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                echo "📥 Checking out source code..."
+                git url: 'https://github.com/clouddevopstrainer/spring.git', branch: 'main'
+            }
+        }
+
+        stage('Build') {
+            steps {
+                echo "🔨 Building Spring Boot application..."
+                sh 'mvn clean package -DskipTests'
+            }
+        }
+
+        stage('Deploy to EC2') {
+            steps {
+                echo "🚀 Deploying application to EC2..."
+                sshagent([env.SSH_CREDENTIALS]) {
+                    sh """#!/bin/bash
+                        set -euo pipefail
+
+                        echo "📦 Copying JAR to EC2..."
+                        rsync -avz -e "ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10" target/${JAR_NAME} ${EC2_USER}@${EC2_HOST}:${APP_DIR}/
+
+                        echo "🔑 Connecting to EC2 and deploying app..."
+                        ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 ${EC2_USER}@${EC2_HOST} APP_DIR=${APP_DIR} JAR_NAME=${JAR_NAME} APP_PORT=${APP_PORT} PID_FILE=${PID_FILE} LOG_FILE=${LOG_FILE} MAX_LOGS=${MAX_LOGS} HEALTH_TIMEOUT=${HEALTH_TIMEOUT} HEALTH_INTERVAL=${HEALTH_INTERVAL} <<"ENDSSH"
+                            set -euo pipefail
+
+                            echo "🔹 Stopping previous application if running..."
+                            if [ -f "\$PID_FILE" ] && kill -0 \$(cat "\$PID_FILE") 2>/dev/null; then
+                                kill \$(cat "\$PID_FILE") 2>/dev/null || true
+                                sleep 5
+                                kill -9 \$(cat "\$PID_FILE") 2>/dev/null || true
+                                rm -f "\$PID_FILE"
+                                echo "🛑 Previous app stopped"
+                            fi
+
+                            echo "📂 Rotating logs..."
+                            if [ -f "\$LOG_FILE" ]; then
+                                for i in \$(seq \$MAX_LOGS -1 1); do
+                                    [ -f "\$LOG_FILE.\$i" ] && mv "\$LOG_FILE.\$i" "\$LOG_FILE.\$((i+1))"
+                                done
+                                mv "\$LOG_FILE" "\$LOG_FILE.1"
+                            fi
+
+                            echo "💾 Backing up current JAR for rollback..."
+                            if [ -f "\$APP_DIR/\$JAR_NAME.bak" ]; then
+                                rm -f "\$APP_DIR/\$JAR_NAME.bak"
+                            fi
+                            if [ -f "\$APP_DIR/\$JAR_NAME" ]; then
+                                cp "\$APP_DIR/\$JAR_NAME" "\$APP_DIR/\$JAR_NAME.bak"
+                            fi
+
+                            echo "🚀 Starting new application..."
+                            nohup java -jar "\$APP_DIR/\$JAR_NAME" --server.port=\$APP_PORT > "\$LOG_FILE" 2>&1 &
+                            echo \$! > "\$PID_FILE"
+                            chown ubuntu:ubuntu "\$PID_FILE" "\$LOG_FILE"
+
+                            echo "⏳ Waiting for application to be UP..."
+                            ELAPSED=0
+                            while [ \$ELAPSED -lt \$HEALTH_TIMEOUT ]; do
+                                HTTP_STATUS=\$(curl -s -o /dev/null -w "%{http_code}" http://localhost:\$APP_PORT/actuator/health || true)
+                                if [ "\$HTTP_STATUS" == "200" ]; then
+                                    echo "✅ Application is UP and running"
+                                    exit 0
+                                fi
+                                sleep \$HEALTH_INTERVAL
+                                ELAPSED=\$((ELAPSED + HEALTH_INTERVAL))
+                            done
+
+                            echo "⚠️ Application failed to start. Rolling back..."
+                            if [ -f "\$APP_DIR/\$JAR_NAME.bak" ]; then
+                                mv "\$APP_DIR/\$JAR_NAME.bak" "\$APP_DIR/\$JAR_NAME"
+                                nohup java -jar "\$APP_DIR/\$JAR_NAME" --server.port=\$APP_PORT > "\$LOG_FILE" 2>&1 &
+                                echo \$! > "\$PID_FILE"
+                                echo "♻️ Rollback completed. Previous version is running."
+                            fi
+                            exit 1
+ENDSSH
+                    """
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo "🎉 Deployment succeeded!"
+        }
+        failure {
+            echo "❌ Deployment failed. Check logs for details."
+        }
+    }
+}
